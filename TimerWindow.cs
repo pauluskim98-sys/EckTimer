@@ -39,6 +39,7 @@ namespace EckTimer
         private readonly ToolStripMenuItem presetMenu = new ToolStripMenuItem("Timer-Vorlagen");
         private Point? moveOrigin;
         private Rectangle digitBounds;
+        private readonly List<Rectangle> durationEditTargets = new List<Rectangle>(7);
         private float digitFontSize;
         private Font editorFont;
         private string originalEditText;
@@ -780,6 +781,7 @@ namespace EckTimer
                     bright ? Color.FromArgb(23, 24, 32) : Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 area.Height -= captionHeight;
             }
+            durationEditTargets.Clear();
             if (!durationEditor.Visible) DrawTime(graphics, area, foreground);
         }
 
@@ -794,9 +796,29 @@ namespace EckTimer
                 FontStyle.Regular, GraphicsUnit.Pixel))
             {
                 var size = TextRenderer.MeasureText(graphics, display, font, Size.Empty, measure);
-                digitBounds = Rectangle.Intersect(area, new Rectangle(
+                var textBounds = new Rectangle(
                     area.X + (area.Width - size.Width) / 2, area.Y + (area.Height - size.Height) / 2,
-                    size.Width, size.Height));
+                    size.Width, size.Height);
+                digitBounds = Rectangle.Intersect(area, textBounds);
+                if (mode == 0)
+                {
+                    int left = textBounds.Left;
+                    int insetY = textBounds.Height / 5;
+                    for (int i = 0; i < display.Length; i++)
+                    {
+                        int right = i + 1 == display.Length ? textBounds.Right : textBounds.Left
+                            + TextRenderer.MeasureText(graphics, display.Substring(0, i + 1), font, Size.Empty, measure).Width;
+                        if (char.IsDigit(display[i]) && right > left)
+                        {
+                            int width = right - left;
+                            int insetX = Math.Min((width - 1) / 2, Math.Max(1, width / 6));
+                            var target = Rectangle.FromLTRB(left + insetX, textBounds.Top + insetY,
+                                right - insetX, textBounds.Bottom - insetY);
+                            durationEditTargets.Add(Rectangle.Intersect(target, area));
+                        }
+                        left = right;
+                    }
+                }
                 TextRenderer.DrawText(graphics, display, font, area, color, measure
                     | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
@@ -891,22 +913,26 @@ namespace EckTimer
             return top ? 12 : bottom ? 15 : left ? 10 : right ? 11 : 1;
         }
 
+        private bool CanEditDurationAt(Point point)
+        {
+            if (mode != 0 || durationEditor.Visible || notifications.Active != Signal.None) return false;
+            foreach (var target in durationEditTargets)
+                if (target.Contains(point)) return true;
+            return false;
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
             if (notifications.Active != Signal.None) { Dismiss(); return; }
+            int edge = GetResizeEdge(e.Location);
             if (e.Clicks == 2)
             {
-                if (digitBounds.Contains(e.Location))
-                {
-                    if (mode == 0) BeginDurationEdit(e.Location);
-                }
-                else
-                    ToggleCompact();
+                if (edge == 1 && CanEditDurationAt(e.Location)) BeginDurationEdit(e.Location);
+                else ToggleCompact();
                 return;
             }
-            int edge = GetResizeEdge(e.Location);
             if (edge != 1)
             {
                 resizeEdge = edge;
@@ -932,7 +958,8 @@ namespace EckTimer
             Cursor = edge == 10 || edge == 11 ? Cursors.SizeWE
                 : edge == 12 || edge == 15 ? Cursors.SizeNS
                 : edge == 13 || edge == 17 ? Cursors.SizeNWSE
-                : edge == 14 || edge == 16 ? Cursors.SizeNESW : Cursors.Default;
+                : edge == 14 || edge == 16 ? Cursors.SizeNESW
+                : e.Button == MouseButtons.None && CanEditDurationAt(e.Location) ? Cursors.IBeam : Cursors.Default;
             if (resizeEdge != 0 && e.Button == MouseButtons.Left)
             {
                 var mouse = PointToScreen(e.Location);
@@ -953,6 +980,12 @@ namespace EckTimer
             var point = PointToScreen(e.Location);
             ReleaseCapture();
             SendMessage(Handle, 0xA1, (IntPtr)2, (IntPtr)((point.X & 65535) | (point.Y << 16)));
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (resizeEdge == 0) Cursor = Cursors.Default;
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)

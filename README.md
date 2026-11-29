@@ -4,7 +4,7 @@ EckTimer ist eine Windows-Desktop-App. Starte EckTimer.exe per Doppelklick. Die 
 
 ## Bedienung
 
-- **Timer:** Auf die große Zeitanzeige doppelklicken und die Dauer eingeben, etwa 00:05:00. Enter übernimmt die Eingabe, Escape verwirft sie. Start, Pause, Fortsetzen und Zurücksetzen beziehen sich auf die eingestellte Dauer.
+- **Timer:** Zum Bearbeiten der Dauer direkt auf eine Ziffer doppelklicken. Dort erscheint der Textcursor. Ein Doppelklick auf die freie Fläche um die Ziffern wechselt zwischen Mini- und Normalansicht. Enter übernimmt die Eingabe, Escape verwirft sie. Start, Pause, Fortsetzen und Zurücksetzen beziehen sich auf die eingestellte Dauer.
 - **Stoppuhr:** Start, Pause, Fortsetzen und Zurücksetzen.
 - **Wecker:** Uhrzeit im 24-Stunden-Format wählen und aktivieren. Der Wecker klingelt einmal beim nächsten Erreichen der gewählten Uhrzeit. Im Wecker-Tab zeigt die große Anzeige die aktuelle Uhrzeit.
 - **Mini-Fenster:** Den Fensterrand oder eine Ecke ziehen. Bei Standardskalierung sind bis zu 72 × 28 Pixel möglich. Im Mini-Modus lässt sich das Fenster an der Zeitanzeige verschieben.
