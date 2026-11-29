@@ -61,7 +61,7 @@ namespace EckTimer
         private static MemoryStream BuildRing()
         {
             const int rate = 22050;
-            const int samples = rate * 2;
+            const int samples = rate * 3;
             var stream = new MemoryStream();
             var writer = new BinaryWriter(stream);
             writer.Write(0x46464952);
@@ -79,16 +79,25 @@ namespace EckTimer
             writer.Write(samples * 2);
             for (int i = 0; i < samples; i++)
             {
-                double t = (double)i / rate;
-                double note = t < .4 ? t : t - .48;
-                double frequency = t < .4 ? 660 : 880;
-                double envelope = note >= 0 && note < .36
-                    ? Math.Min(1, note / .018) * Math.Min(1, (.36 - note) / .13) : 0;
-                writer.Write((short)(9000 * envelope * Math.Sin(2 * Math.PI * frequency * t)));
+                double time = (double)i / rate;
+                double first = Chime(time, 392.00, .55);
+                double second = Chime(time - .30, 523.25, .70);
+                writer.Write((short)Math.Round(5600 * first + 4800 * second));
             }
             writer.Flush();
             stream.Position = 0;
             return stream;
+        }
+
+        private static double Chime(double time, double frequency, double duration)
+        {
+            if (time < 0 || time >= duration) return 0;
+            double attack = .5 - .5 * Math.Cos(Math.PI * Math.Min(1, time / .045));
+            double release = .5 - .5 * Math.Cos(Math.PI * Math.Min(1, (duration - time) / .16));
+            double angle = 2 * Math.PI * frequency * time;
+            double tone = Math.Sin(angle) * Math.Exp(-4.5 * time);
+            double overtone = .13 * Math.Sin(2 * angle) * Math.Exp(-11 * time);
+            return attack * release * (tone + overtone);
         }
 
         [StructLayout(LayoutKind.Sequential)]
