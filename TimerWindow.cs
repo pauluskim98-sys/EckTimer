@@ -58,7 +58,10 @@ namespace EckTimer
         private readonly string settingsPath;
         private NotesWindow notesWindow;
         private SizeF normalNotesSize = new SizeF(310, 235), compactNotesSize = new SizeF(220, 160);
-        private bool notesReady, notesOpen;
+        private PointF? notesOffset;
+        private Rectangle notesGestureBounds;
+        private bool notesReady, notesOpen, notesLayoutQueued;
+        private bool normalNotesManualHeight, compactNotesManualHeight;
         private string notesText = "";
         private readonly Font digital = new Font("Bahnschrift", 48, FontStyle.Regular, GraphicsUnit.Pixel);
         private Rectangle timeArea;
@@ -282,7 +285,7 @@ namespace EckTimer
                 control.ForeColor = Paper;
                 if (control is Button || control is TextBox) control.BackColor = PanelColor;
             }
-            if (notesWindow != null) notesWindow.ApplyTheme(PanelColor, Paper);
+            if (notesWindow != null) notesWindow.ApplyTheme(PanelColor, Paper, Muted);
             Arrange();
         }
 
@@ -316,41 +319,87 @@ namespace EckTimer
             {
                 notesWindow = new NotesWindow(notesText, text =>
                 {
+                    if (notesText == text) return;
                     notesText = text;
+                    normalNotesManualHeight = compactNotesManualHeight = false;
+                    QueueNotesLayout();
                     notesSaveTimer.Stop();
                     notesSaveTimer.Start();
                 }, ToggleNotes);
                 notesWindow.TopMost = TopMost;
-                notesWindow.ApplyTheme(PanelColor, Paper);
-                notesWindow.ResizeEnd += (sender, args) => RememberNotesSize();
+                notesWindow.ApplyTheme(PanelColor, Paper, Muted);
+                notesWindow.ShortcutHintDismissed += (sender, args) => QueueNotesLayout();
+                notesWindow.ResizeBegin += (sender, args) => notesGestureBounds = notesWindow.Bounds;
+                notesWindow.ResizeEnd += (sender, args) => RememberNotesPlacement();
             }
 
             float scale = LayoutScale;
             var size = compact ? compactNotesSize : normalNotesSize;
-            var work = Screen.FromRectangle(Bounds).WorkingArea;
-            int width = (int)Math.Min(work.Width, Math.Round(size.Width * (double)scale));
-            int height = (int)Math.Min(work.Height, Math.Round(size.Height * (double)scale));
-            int gap = (int)Math.Round(4 * scale);
             int x = Left, y = Top;
-            if (Right + gap + width <= work.Right) x = Right + gap;
-            else if (Left - gap - width >= work.Left) x = Left - gap - width;
-            else if (Bottom + gap + height <= work.Bottom) y = Bottom + gap;
-            else if (Top - gap - height >= work.Top) y = Top - gap - height;
-            else x = work.Right - Right >= Left - work.Left ? Right + gap : Left - gap - width;
+            var screen = Screen.FromRectangle(Bounds);
+            if (notesOffset.HasValue)
+            {
+                x += (int)Math.Round(notesOffset.Value.X * scale);
+                y += (int)Math.Round(notesOffset.Value.Y * scale);
+                screen = Screen.FromPoint(new Point(x, y));
+            }
+            var work = screen.WorkingArea;
+            int width = (int)Math.Min(work.Width, Math.Round(size.Width * (double)scale));
+            int preferredHeight = (int)Math.Min(work.Height, Math.Round(size.Height * (double)scale));
+            notesWindow.SetLayoutScale(scale);
+            notesWindow.SetPreferredSize(new Size(width, preferredHeight));
+            bool manualHeight = compact ? compactNotesManualHeight : normalNotesManualHeight;
+            int height = manualHeight ? preferredHeight : Math.Min(work.Height, notesWindow.GetFittedHeight(width));
+            if (!notesOffset.HasValue)
+            {
+                int gap = (int)Math.Round(4 * scale);
+                if (Right + gap + width <= work.Right) x = Right + gap;
+                else if (Left - gap - width >= work.Left) x = Left - gap - width;
+                else if (Bottom + gap + height <= work.Bottom) y = Bottom + gap;
+                else if (Top - gap - height >= work.Top) y = Top - gap - height;
+                else x = work.Right - Right >= Left - work.Left ? Right + gap : Left - gap - width;
+            }
             x = Math.Max(work.Left, Math.Min(x, work.Right - width));
             y = Math.Max(work.Top, Math.Min(y, work.Bottom - height));
-            notesWindow.SetLayoutScale(scale);
             var target = new Rectangle(x, y, width, height);
             if (notesWindow.Bounds != target) notesWindow.Bounds = target;
-            if (!notesWindow.Visible) notesWindow.Show(this);
+            if (!notesWindow.Visible)
+            {
+                notesWindow.Show(this);
+                QueueNotesLayout();
+            }
         }
 
-        private void RememberNotesSize()
+        private void QueueNotesLayout()
+        {
+            if (!notesReady || notesLayoutQueued) return;
+            notesLayoutQueued = true;
+            BeginInvoke((MethodInvoker)(() =>
+            {
+                notesLayoutQueued = false;
+                ArrangeNotesWindow();
+            }));
+        }
+
+        private void RememberNotesPlacement()
         {
             float scale = LayoutScale;
-            var size = new SizeF(notesWindow.Width / scale, notesWindow.Height / scale);
-            if (compact) compactNotesSize = size;
-            else normalNotesSize = size;
+            var start = notesGestureBounds;
+            var end = notesWindow.Bounds;
+            notesGestureBounds = Rectangle.Empty;
+            if (start.IsEmpty || start.Size != end.Size)
+            {
+                var size = new SizeF(end.Width / scale, end.Height / scale);
+                if (compact) compactNotesSize = size;
+                else normalNotesSize = size;
+            }
+            if (start.IsEmpty || start.Height != end.Height)
+            {
+                if (compact) compactNotesManualHeight = true;
+                else normalNotesManualHeight = true;
+            }
+            if (!start.IsEmpty && start.Location != end.Location && (start.Size == end.Size || notesOffset.HasValue))
+                notesOffset = new PointF((end.Left - Left) / scale, (end.Top - Top) / scale);
             ArrangeNotesWindow();
             SaveSettings();
         }
@@ -826,10 +875,11 @@ namespace EckTimer
         private int GetResizeEdge(Point p)
         {
             float scale = LayoutScale;
-            int border = (int)Math.Round(5 * scale);
-            int corner = (int)Math.Round(20 * scale);
+            int border = (int)Math.Round((compact ? 6 : 5) * scale);
+            int corner = (int)Math.Round((compact ? 28 : 20) * scale);
             int width = ClientSize.Width, height = ClientSize.Height;
-            int cornerWidth = Math.Min(corner, width / 3), cornerHeight = Math.Min(corner, height / 3);
+            int cornerWidth = Math.Min(corner, compact ? (width - 6) / 2 : width / 3);
+            int cornerHeight = Math.Min(corner, compact ? (height - 6) / 2 : height / 3);
             int fromRight = width - 1 - p.X, fromBottom = height - 1 - p.Y;
             bool left = p.X < border, right = fromRight < border;
             bool top = p.Y < border, bottom = fromBottom < border;
@@ -999,6 +1049,14 @@ namespace EckTimer
                 if (fields.Length > 18) bool.TryParse(fields[18], out notesOpen);
                 normalNotesSize = ReadNotesSize(fields, 19, normalNotesSize);
                 compactNotesSize = ReadNotesSize(fields, 21, compactNotesSize);
+                float offsetX, offsetY;
+                var culture = CultureInfo.InvariantCulture;
+                if (fields.Length > 25 && float.TryParse(fields[24], NumberStyles.Float, culture, out offsetX)
+                    && float.TryParse(fields[25], NumberStyles.Float, culture, out offsetY)
+                    && Math.Abs(offsetX) <= 1000000 && Math.Abs(offsetY) <= 1000000)
+                    notesOffset = new PointF(offsetX, offsetY);
+                if (fields.Length > 26) bool.TryParse(fields[26], out normalNotesManualHeight);
+                if (fields.Length > 27) bool.TryParse(fields[27], out compactNotesManualHeight);
                 if (fields.Length > 23) notesText = Encoding.UTF8.GetString(Convert.FromBase64String(fields[23]));
             }
             catch (IOException) { }
@@ -1045,7 +1103,10 @@ namespace EckTimer
                     mini.X, mini.Y, mini.Width, mini.Height, normalSize.Width, normalSize.Height,
                     notesOpen, normalNotesSize.Width.ToString("R", culture), normalNotesSize.Height.ToString("R", culture),
                     compactNotesSize.Width.ToString("R", culture), compactNotesSize.Height.ToString("R", culture),
-                    Convert.ToBase64String(Encoding.UTF8.GetBytes(notesText))
+                    Convert.ToBase64String(Encoding.UTF8.GetBytes(notesText)),
+                    notesOffset.HasValue ? notesOffset.Value.X.ToString("R", culture) : "",
+                    notesOffset.HasValue ? notesOffset.Value.Y.ToString("R", culture) : "",
+                    normalNotesManualHeight, compactNotesManualHeight
                 }));
                 if (File.Exists(settingsPath)) File.Replace(temporaryPath, settingsPath, null);
                 else File.Move(temporaryPath, settingsPath);
