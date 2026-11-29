@@ -43,7 +43,7 @@ namespace EckTimer
         private int resizeEdge;
         private Point resizeOrigin;
         private Rectangle resizeBounds;
-        private Size miniSize = new Size(100, 34);
+        private Rectangle miniBounds;
         private readonly Button action, reset, minimize, close, templates, settings;
         private readonly FlowLayoutPanel presetStrip = new FlowLayoutPanel { AutoScroll = true, WrapContents = false };
         private readonly ToolStripMenuItem themeMenu = new ToolStripMenuItem("Dunkle Ansicht") { CheckOnClick = true };
@@ -54,7 +54,7 @@ namespace EckTimer
         private readonly string settingsPath;
         private readonly Font digital = new Font("Bahnschrift", 48, FontStyle.Regular, GraphicsUnit.Pixel);
         private Rectangle timeArea;
-        private Rectangle normalSize;
+        private Size normalSize;
         private bool compact, settingUp = true;
         private int mode;
         private string display = "";
@@ -151,9 +151,10 @@ namespace EckTimer
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            bool openedInNormalSize = Width >= 310 && Height >= 280;
             Arrange();
-            if (openedInNormalSize && compact) Expand();
+            if (compact && (miniBounds.IsEmpty || Bounds != KeepVisible(miniBounds)) && Width >= 310 && Height >= 280)
+                Expand();
+            RememberWindowSize();
             refresh = new System.Threading.Timer(QueueRefresh, null, 0, 50);
         }
 
@@ -353,12 +354,14 @@ namespace EckTimer
             if (mode == 1 && time.StopwatchRunning != shrinking) time.ToggleStopwatch();
             if (compact)
             {
-                miniSize = Size;
                 Expand();
             }
             else
             {
-                Bounds = KeepVisible(new Rectangle(Location, miniSize));
+                normalSize = Size;
+                var target = miniBounds.IsEmpty ? new Rectangle(Location, new Size(100, 34)) : miniBounds;
+                Bounds = KeepVisible(target);
+                RememberWindowSize();
             }
             UpdateDisplay();
         }
@@ -557,7 +560,6 @@ namespace EckTimer
             minimize.Show();
             close.Show();
             pinned.Show();
-            if (resizeEdge == 0) normalSize = Bounds;
             place(minimize, w - 77, 13, 28, 25);
             place(close, w - 43, 13, 28, 25);
 
@@ -597,8 +599,19 @@ namespace EckTimer
             graphics.Clear(background);
             if (!compact)
             {
-                TextRenderer.DrawText(graphics, "EckTimer", Font, new Rectangle((int)(18 * LayoutScale), (int)(13 * LayoutScale), (int)(105 * LayoutScale), (int)(25 * LayoutScale)),
-                    bright ? Color.FromArgb(23, 24, 32) : Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                float scale = LayoutScale;
+                var captionColor = bright ? Color.FromArgb(23, 24, 32) : Muted;
+                TextRenderer.DrawText(graphics, "EckTimer", Font, new Rectangle((int)(18 * scale), (int)(13 * scale), (int)(105 * scale), (int)(25 * scale)),
+                    captionColor, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                string hint = mode == 2 || (mode == 0 ? time.CountdownRunning : time.StopwatchRunning)
+                    ? "Doppelklick für Mini-Ansicht" : "Doppelklick zum Starten und Verkleinern";
+                int hintHeight = (int)Math.Round(14 * scale);
+                using (var hintFont = new Font(Font.FontFamily, 11 * scale, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    TextRenderer.DrawText(graphics, hint, hintFont,
+                        new Rectangle(0, ClientSize.Height - hintHeight, ClientSize.Width, hintHeight), captionColor,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                }
             }
 
             var area = timeArea;
@@ -642,7 +655,7 @@ namespace EckTimer
         private void Expand()
         {
             float scale = LayoutScale;
-            var size = normalSize.Size;
+            var size = normalSize;
             if (size.Width < 310 * scale || size.Height < 280 * scale)
                 size = new Size((int)(412 * scale), (int)(375 * scale));
             var target = new Rectangle(Location, size);
@@ -702,10 +715,20 @@ namespace EckTimer
 
         private int GetResizeEdge(Point p)
         {
-            bool left = p.X < 5, right = p.X >= ClientSize.Width - 5;
-            bool top = p.Y < 5, bottom = p.Y >= ClientSize.Height - 5;
-            return top ? (left ? 13 : right ? 14 : 12) :
-                bottom ? (left ? 16 : right ? 17 : 15) : left ? 10 : right ? 11 : 1;
+            float scale = LayoutScale;
+            int border = (int)Math.Round(5 * scale);
+            int corner = (int)Math.Round(20 * scale);
+            int width = ClientSize.Width, height = ClientSize.Height;
+            int cornerWidth = Math.Min(corner, width / 3), cornerHeight = Math.Min(corner, height / 3);
+            int fromRight = width - 1 - p.X, fromBottom = height - 1 - p.Y;
+            bool left = p.X < border, right = fromRight < border;
+            bool top = p.Y < border, bottom = fromBottom < border;
+
+            if ((top && p.X < cornerWidth) || (left && p.Y < cornerHeight)) return 13;
+            if ((top && fromRight < cornerWidth) || (right && p.Y < cornerHeight)) return 14;
+            if ((bottom && p.X < cornerWidth) || (left && fromBottom < cornerHeight)) return 16;
+            if ((bottom && fromRight < cornerWidth) || (right && fromBottom < cornerHeight)) return 17;
+            return top ? 12 : bottom ? 15 : left ? 10 : right ? 11 : 1;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -780,7 +803,7 @@ namespace EckTimer
             {
                 resizeEdge = 0;
                 KeepWindowOnScreen();
-                if (!compact) normalSize = Bounds;
+                RememberWindowSize();
             }
             moveOrigin = null;
         }
@@ -794,7 +817,7 @@ namespace EckTimer
             if (resized)
             {
                 KeepWindowOnScreen();
-                if (!compact) normalSize = Bounds;
+                RememberWindowSize();
             }
         }
 
@@ -802,6 +825,14 @@ namespace EckTimer
         {
             base.OnResizeEnd(e);
             KeepWindowOnScreen();
+            RememberWindowSize();
+        }
+
+        private void RememberWindowSize()
+        {
+            if (WindowState != FormWindowState.Normal) return;
+            if (compact) miniBounds = Bounds;
+            else normalSize = Size;
         }
 
         private void KeepWindowOnScreen()
@@ -844,6 +875,16 @@ namespace EckTimer
                         if (int.TryParse(entry, out preset) && preset > 0 && preset <= 3599999 && !presets.Contains(preset))
                             presets.Add(preset);
                     }
+                int miniX, miniY, miniWidth, miniHeight;
+                if (fields.Length > 15 && int.TryParse(fields[12], out miniX) && int.TryParse(fields[13], out miniY)
+                    && int.TryParse(fields[14], out miniWidth) && int.TryParse(fields[15], out miniHeight)
+                    && miniWidth >= 72 && miniHeight >= 28)
+                    miniBounds = new Rectangle(miniX, miniY, miniWidth, miniHeight);
+
+                int normalWidth, normalHeight;
+                if (fields.Length > 17 && int.TryParse(fields[16], out normalWidth) && int.TryParse(fields[17], out normalHeight)
+                    && normalWidth >= 310 && normalHeight >= 280)
+                    normalSize = new Size(normalWidth, normalHeight);
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -866,12 +907,14 @@ namespace EckTimer
         private bool SaveSettings()
         {
             var bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            var mini = compact ? bounds : miniBounds;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(settingsPath));
                 File.WriteAllText(settingsPath, string.Join("|", new object[] {
                     bounds.X, bounds.Y, bounds.Width, bounds.Height, TopMost, mode, (int)time.Duration.TotalSeconds,
-                    (int)time.CountdownSignal, (int)time.AlarmSignal, (int)alarm.Value.TimeOfDay.TotalMinutes, string.Join(",", presets), themeMenu.Checked
+                    (int)time.CountdownSignal, (int)time.AlarmSignal, (int)alarm.Value.TimeOfDay.TotalMinutes, string.Join(",", presets), themeMenu.Checked,
+                    mini.X, mini.Y, mini.Width, mini.Height, normalSize.Width, normalSize.Height
                 }));
                 return true;
             }
