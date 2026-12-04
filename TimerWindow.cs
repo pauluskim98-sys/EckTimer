@@ -1,7 +1,9 @@
 ﻿using System;
 using System.Drawing;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 
 using System.IO;
 using System.Windows.Forms;
@@ -37,24 +39,34 @@ namespace EckTimer
         private readonly ToolStripMenuItem presetMenu = new ToolStripMenuItem("Timer-Vorlagen");
         private Point? moveOrigin;
         private Rectangle digitBounds;
+        private readonly List<Rectangle> durationEditTargets = new List<Rectangle>(7);
         private float digitFontSize;
         private Font editorFont;
         private string originalEditText;
         private int resizeEdge;
         private Point resizeOrigin;
         private Rectangle resizeBounds;
-        private Size miniSize = new Size(100, 34);
-        private readonly Button action, reset, minimize, close, templates, settings;
+        private Rectangle miniBounds;
+        private readonly Button action, reset, minimize, close, templates, settings, notesToggle;
         private readonly FlowLayoutPanel presetStrip = new FlowLayoutPanel { AutoScroll = true, WrapContents = false };
         private readonly ToolStripMenuItem themeMenu = new ToolStripMenuItem("Dunkle Ansicht") { CheckOnClick = true };
         private readonly CheckBox sound, blink, pinned;
         private readonly DateTimePicker alarm;
         private readonly ToolStripMenuItem menuPin;
+        private readonly ToolStripMenuItem notesMenu = new ToolStripMenuItem("Notizen einblenden");
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
+        private readonly Timer notesSaveTimer = new Timer { Interval = 550 };
         private readonly string settingsPath;
+        private NotesWindow notesWindow;
+        private SizeF normalNotesSize = new SizeF(310, 235), compactNotesSize = new SizeF(220, 160);
+        private PointF? notesOffset;
+        private Rectangle notesGestureBounds;
+        private bool notesReady, notesOpen, notesLayoutQueued;
+        private bool normalNotesManualHeight, compactNotesManualHeight;
+        private string notesText = "";
         private readonly Font digital = new Font("Bahnschrift", 48, FontStyle.Regular, GraphicsUnit.Pixel);
         private Rectangle timeArea;
-        private Rectangle normalSize;
+        private Size normalSize;
         private bool compact, settingUp = true;
         private int mode;
         private string display = "";
@@ -108,9 +120,15 @@ namespace EckTimer
             close = MakeButton("×", Close);
             close.AccessibleName = "Schließen";
             settings = MakeButton("Einstellungen", ShowSettings);
+            notesToggle = MakeButton("Notiz", ToggleNotes);
             sound = MakeCheck("Ton abspielen", SaveSignal);
             blink = MakeCheck("Fenster blinken lassen", SaveSignal);
-            pinned = MakeCheck("Immer im Vordergrund", () => { TopMost = pinned.Checked; menuPin.Checked = TopMost; });
+            pinned = MakeCheck("Immer im Vordergrund", () =>
+            {
+                TopMost = pinned.Checked;
+                menuPin.Checked = TopMost;
+                if (notesWindow != null) notesWindow.TopMost = TopMost;
+            });
 
             for (int i = 0; i < Modes.Length; i++)
             {
@@ -125,6 +143,9 @@ namespace EckTimer
             menuPin = new ToolStripMenuItem("Immer im Vordergrund") { CheckOnClick = true };
             menuPin.CheckedChanged += (sender, args) => pinned.Checked = menuPin.Checked;
             menu.Items.Add(menuPin);
+            notesMenu.ShortcutKeyDisplayString = "Strg+N";
+            notesMenu.Click += (sender, args) => ToggleNotes();
+            menu.Items.Add(notesMenu);
             menu.Items.Add(presetMenu);
             menu.Items.Add("Einstellungen", null, (sender, args) => ShowSettings());
             menu.Items.Add("Bedienelemente anzeigen", null, (sender, args) => Expand());
@@ -138,6 +159,12 @@ namespace EckTimer
             time.SetDuration(TimeSpan.FromMinutes(5));
             alarm.Value = DateTime.Today.AddHours(7);
             LoadSettings();
+            notesSaveTimer.Tick += (sender, args) =>
+            {
+                notesSaveTimer.Stop();
+                SaveSettings();
+            };
+            UpdateNotesToggle();
             themeMenu.CheckedChanged += (sender, args) => { ApplyTheme(); RefreshPresetStrip(); SaveSettings(); };
             ApplyTheme();
             RefreshPresetStrip();
@@ -151,9 +178,12 @@ namespace EckTimer
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            bool openedInNormalSize = Width >= 310 && Height >= 280;
             Arrange();
-            if (openedInNormalSize && compact) Expand();
+            if (compact && (miniBounds.IsEmpty || Bounds != KeepVisible(miniBounds)) && Width >= 310 && Height >= 280)
+                Expand();
+            RememberWindowSize();
+            notesReady = true;
+            ArrangeNotesWindow();
             refresh = new System.Threading.Timer(QueueRefresh, null, 0, 50);
         }
 
@@ -256,7 +286,123 @@ namespace EckTimer
                 control.ForeColor = Paper;
                 if (control is Button || control is TextBox) control.BackColor = PanelColor;
             }
+            if (notesWindow != null) notesWindow.ApplyTheme(PanelColor, Paper, Muted);
             Arrange();
+        }
+
+        private void ToggleNotes()
+        {
+            notesOpen = !notesOpen;
+            UpdateNotesToggle();
+            ArrangeNotesWindow();
+            if (notesOpen && notesWindow != null) notesWindow.FocusEditor();
+            else if (WindowState == FormWindowState.Normal) Activate();
+            SaveSettings();
+        }
+
+        private void UpdateNotesToggle()
+        {
+            string label = notesOpen ? "Notizen ausblenden" : "Notizen einblenden";
+            notesMenu.Text = label;
+            notesToggle.AccessibleName = label;
+        }
+
+        private void ArrangeNotesWindow()
+        {
+            if (!notesReady) return;
+            if (!notesOpen || !Visible || WindowState != FormWindowState.Normal)
+            {
+                if (notesWindow != null && notesWindow.Visible) notesWindow.Hide();
+                return;
+            }
+
+            if (notesWindow == null)
+            {
+                notesWindow = new NotesWindow(notesText, text =>
+                {
+                    if (notesText == text) return;
+                    notesText = text;
+                    normalNotesManualHeight = compactNotesManualHeight = false;
+                    QueueNotesLayout();
+                    notesSaveTimer.Stop();
+                    notesSaveTimer.Start();
+                }, ToggleNotes);
+                notesWindow.TopMost = TopMost;
+                notesWindow.ApplyTheme(PanelColor, Paper, Muted);
+                notesWindow.ShortcutHintDismissed += (sender, args) => QueueNotesLayout();
+                notesWindow.ResizeBegin += (sender, args) => notesGestureBounds = notesWindow.Bounds;
+                notesWindow.ResizeEnd += (sender, args) => RememberNotesPlacement();
+            }
+
+            float scale = LayoutScale;
+            var size = compact ? compactNotesSize : normalNotesSize;
+            int x = Left, y = Top;
+            var screen = Screen.FromRectangle(Bounds);
+            if (notesOffset.HasValue)
+            {
+                x += (int)Math.Round(notesOffset.Value.X * scale);
+                y += (int)Math.Round(notesOffset.Value.Y * scale);
+                screen = Screen.FromPoint(new Point(x, y));
+            }
+            var work = screen.WorkingArea;
+            int width = (int)Math.Min(work.Width, Math.Round(size.Width * (double)scale));
+            int preferredHeight = (int)Math.Min(work.Height, Math.Round(size.Height * (double)scale));
+            notesWindow.SetLayoutScale(scale);
+            notesWindow.SetPreferredSize(new Size(width, preferredHeight));
+            bool manualHeight = compact ? compactNotesManualHeight : normalNotesManualHeight;
+            int height = manualHeight ? preferredHeight : Math.Min(work.Height, notesWindow.GetFittedHeight(width));
+            if (!notesOffset.HasValue)
+            {
+                int gap = (int)Math.Round(4 * scale);
+                if (Right + gap + width <= work.Right) x = Right + gap;
+                else if (Left - gap - width >= work.Left) x = Left - gap - width;
+                else if (Bottom + gap + height <= work.Bottom) y = Bottom + gap;
+                else if (Top - gap - height >= work.Top) y = Top - gap - height;
+                else x = work.Right - Right >= Left - work.Left ? Right + gap : Left - gap - width;
+            }
+            x = Math.Max(work.Left, Math.Min(x, work.Right - width));
+            y = Math.Max(work.Top, Math.Min(y, work.Bottom - height));
+            var target = new Rectangle(x, y, width, height);
+            if (notesWindow.Bounds != target) notesWindow.Bounds = target;
+            if (!notesWindow.Visible)
+            {
+                notesWindow.Show(this);
+                QueueNotesLayout();
+            }
+        }
+
+        private void QueueNotesLayout()
+        {
+            if (!notesReady || notesLayoutQueued) return;
+            notesLayoutQueued = true;
+            BeginInvoke((MethodInvoker)(() =>
+            {
+                notesLayoutQueued = false;
+                ArrangeNotesWindow();
+            }));
+        }
+
+        private void RememberNotesPlacement()
+        {
+            float scale = LayoutScale;
+            var start = notesGestureBounds;
+            var end = notesWindow.Bounds;
+            notesGestureBounds = Rectangle.Empty;
+            if (start.IsEmpty || start.Size != end.Size)
+            {
+                var size = new SizeF(end.Width / scale, end.Height / scale);
+                if (compact) compactNotesSize = size;
+                else normalNotesSize = size;
+            }
+            if (start.IsEmpty || start.Height != end.Height)
+            {
+                if (compact) compactNotesManualHeight = true;
+                else normalNotesManualHeight = true;
+            }
+            if (!start.IsEmpty && start.Location != end.Location && (start.Size == end.Size || notesOffset.HasValue))
+                notesOffset = new PointF((end.Left - Left) / scale, (end.Top - Top) / scale);
+            ArrangeNotesWindow();
+            SaveSettings();
         }
 
         private void SaveCurrentPreset()
@@ -353,12 +499,14 @@ namespace EckTimer
             if (mode == 1 && time.StopwatchRunning != shrinking) time.ToggleStopwatch();
             if (compact)
             {
-                miniSize = Size;
                 Expand();
             }
             else
             {
-                Bounds = KeepVisible(new Rectangle(Location, miniSize));
+                normalSize = Size;
+                var target = miniBounds.IsEmpty ? new Rectangle(Location, new Size(100, 34)) : miniBounds;
+                Bounds = KeepVisible(target);
+                RememberWindowSize();
             }
             UpdateDisplay();
         }
@@ -505,8 +653,19 @@ namespace EckTimer
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (action == null || WindowState == FormWindowState.Minimized) return;
+            if (action == null) return;
+            if (WindowState == FormWindowState.Minimized)
+            {
+                ArrangeNotesWindow();
+                return;
+            }
             Arrange();
+        }
+
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            ArrangeNotesWindow();
         }
 
         [DllImport("user32.dll")]
@@ -520,6 +679,7 @@ namespace EckTimer
         private void Arrange()
         {
             ArrangeAtScale(LayoutScale);
+            ArrangeNotesWindow();
         }
 
         private void ArrangeAtScale(float scale)
@@ -552,12 +712,13 @@ namespace EckTimer
                 preset.Margin = new Padding(0, 0, px(5), 0);
             }
             settings.Show();
-            place(settings, w - 188, 13, 104, 25);
+            place(settings, w - 178, 13, 94, 25);
+            notesToggle.Show();
+            place(notesToggle, 73, 13, 56, 25);
             action.Show();
             minimize.Show();
             close.Show();
             pinned.Show();
-            if (resizeEdge == 0) normalSize = Bounds;
             place(minimize, w - 77, 13, 28, 25);
             place(close, w - 43, 13, 28, 25);
 
@@ -597,8 +758,19 @@ namespace EckTimer
             graphics.Clear(background);
             if (!compact)
             {
-                TextRenderer.DrawText(graphics, "EckTimer", Font, new Rectangle((int)(18 * LayoutScale), (int)(13 * LayoutScale), (int)(105 * LayoutScale), (int)(25 * LayoutScale)),
-                    bright ? Color.FromArgb(23, 24, 32) : Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                float scale = LayoutScale;
+                var captionColor = bright ? Color.FromArgb(23, 24, 32) : Muted;
+                TextRenderer.DrawText(graphics, "EckTimer", Font, new Rectangle((int)(18 * scale), (int)(13 * scale), (int)(105 * scale), (int)(25 * scale)),
+                    captionColor, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                string hint = mode == 2 || (mode == 0 ? time.CountdownRunning : time.StopwatchRunning)
+                    ? "Doppelklick für Mini-Ansicht" : "Doppelklick zum Starten und Verkleinern";
+                int hintHeight = (int)Math.Round(14 * scale);
+                using (var hintFont = new Font(Font.FontFamily, 11 * scale, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    TextRenderer.DrawText(graphics, hint, hintFont,
+                        new Rectangle(0, ClientSize.Height - hintHeight, ClientSize.Width, hintHeight), captionColor,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                }
             }
 
             var area = timeArea;
@@ -609,6 +781,7 @@ namespace EckTimer
                     bright ? Color.FromArgb(23, 24, 32) : Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 area.Height -= captionHeight;
             }
+            durationEditTargets.Clear();
             if (!durationEditor.Visible) DrawTime(graphics, area, foreground);
         }
 
@@ -623,9 +796,29 @@ namespace EckTimer
                 FontStyle.Regular, GraphicsUnit.Pixel))
             {
                 var size = TextRenderer.MeasureText(graphics, display, font, Size.Empty, measure);
-                digitBounds = Rectangle.Intersect(area, new Rectangle(
+                var textBounds = new Rectangle(
                     area.X + (area.Width - size.Width) / 2, area.Y + (area.Height - size.Height) / 2,
-                    size.Width, size.Height));
+                    size.Width, size.Height);
+                digitBounds = Rectangle.Intersect(area, textBounds);
+                if (mode == 0)
+                {
+                    int left = textBounds.Left;
+                    int insetY = textBounds.Height / 5;
+                    for (int i = 0; i < display.Length; i++)
+                    {
+                        int right = i + 1 == display.Length ? textBounds.Right : textBounds.Left
+                            + TextRenderer.MeasureText(graphics, display.Substring(0, i + 1), font, Size.Empty, measure).Width;
+                        if (char.IsDigit(display[i]) && right > left)
+                        {
+                            int width = right - left;
+                            int insetX = Math.Min((width - 1) / 2, Math.Max(1, width / 6));
+                            var target = Rectangle.FromLTRB(left + insetX, textBounds.Top + insetY,
+                                right - insetX, textBounds.Bottom - insetY);
+                            durationEditTargets.Add(Rectangle.Intersect(target, area));
+                        }
+                        left = right;
+                    }
+                }
                 TextRenderer.DrawText(graphics, display, font, area, color, measure
                     | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
@@ -636,13 +829,14 @@ namespace EckTimer
             if (keys == Keys.Escape && notifications.Active != Signal.None) { Dismiss(); return true; }
             if (compact && keys == Keys.Space) { RunAction(); return true; }
             if (keys == (Keys.Control | Keys.M)) { WindowState = FormWindowState.Minimized; return true; }
+            if (keys == (Keys.Control | Keys.N)) { ToggleNotes(); return true; }
             return base.ProcessCmdKey(ref msg, keys);
         }
 
         private void Expand()
         {
             float scale = LayoutScale;
-            var size = normalSize.Size;
+            var size = normalSize;
             if (size.Width < 310 * scale || size.Height < 280 * scale)
                 size = new Size((int)(412 * scale), (int)(375 * scale));
             var target = new Rectangle(Location, size);
@@ -702,10 +896,29 @@ namespace EckTimer
 
         private int GetResizeEdge(Point p)
         {
-            bool left = p.X < 5, right = p.X >= ClientSize.Width - 5;
-            bool top = p.Y < 5, bottom = p.Y >= ClientSize.Height - 5;
-            return top ? (left ? 13 : right ? 14 : 12) :
-                bottom ? (left ? 16 : right ? 17 : 15) : left ? 10 : right ? 11 : 1;
+            float scale = LayoutScale;
+            int border = (int)Math.Round((compact ? 6 : 5) * scale);
+            int corner = (int)Math.Round((compact ? 28 : 20) * scale);
+            int width = ClientSize.Width, height = ClientSize.Height;
+            int cornerWidth = Math.Min(corner, compact ? (width - 6) / 2 : width / 3);
+            int cornerHeight = Math.Min(corner, compact ? (height - 6) / 2 : height / 3);
+            int fromRight = width - 1 - p.X, fromBottom = height - 1 - p.Y;
+            bool left = p.X < border, right = fromRight < border;
+            bool top = p.Y < border, bottom = fromBottom < border;
+
+            if ((top && p.X < cornerWidth) || (left && p.Y < cornerHeight)) return 13;
+            if ((top && fromRight < cornerWidth) || (right && p.Y < cornerHeight)) return 14;
+            if ((bottom && p.X < cornerWidth) || (left && fromBottom < cornerHeight)) return 16;
+            if ((bottom && fromRight < cornerWidth) || (right && fromBottom < cornerHeight)) return 17;
+            return top ? 12 : bottom ? 15 : left ? 10 : right ? 11 : 1;
+        }
+
+        private bool CanEditDurationAt(Point point)
+        {
+            if (mode != 0 || durationEditor.Visible || notifications.Active != Signal.None) return false;
+            foreach (var target in durationEditTargets)
+                if (target.Contains(point)) return true;
+            return false;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -713,17 +926,13 @@ namespace EckTimer
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
             if (notifications.Active != Signal.None) { Dismiss(); return; }
+            int edge = GetResizeEdge(e.Location);
             if (e.Clicks == 2)
             {
-                if (digitBounds.Contains(e.Location))
-                {
-                    if (mode == 0) BeginDurationEdit(e.Location);
-                }
-                else
-                    ToggleCompact();
+                if (edge == 1 && CanEditDurationAt(e.Location)) BeginDurationEdit(e.Location);
+                else ToggleCompact();
                 return;
             }
-            int edge = GetResizeEdge(e.Location);
             if (edge != 1)
             {
                 resizeEdge = edge;
@@ -749,7 +958,8 @@ namespace EckTimer
             Cursor = edge == 10 || edge == 11 ? Cursors.SizeWE
                 : edge == 12 || edge == 15 ? Cursors.SizeNS
                 : edge == 13 || edge == 17 ? Cursors.SizeNWSE
-                : edge == 14 || edge == 16 ? Cursors.SizeNESW : Cursors.Default;
+                : edge == 14 || edge == 16 ? Cursors.SizeNESW
+                : e.Button == MouseButtons.None && CanEditDurationAt(e.Location) ? Cursors.IBeam : Cursors.Default;
             if (resizeEdge != 0 && e.Button == MouseButtons.Left)
             {
                 var mouse = PointToScreen(e.Location);
@@ -772,6 +982,12 @@ namespace EckTimer
             SendMessage(Handle, 0xA1, (IntPtr)2, (IntPtr)((point.X & 65535) | (point.Y << 16)));
         }
 
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (resizeEdge == 0) Cursor = Cursors.Default;
+        }
+
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
             base.OnMouseCaptureChanged(e);
@@ -780,7 +996,7 @@ namespace EckTimer
             {
                 resizeEdge = 0;
                 KeepWindowOnScreen();
-                if (!compact) normalSize = Bounds;
+                RememberWindowSize();
             }
             moveOrigin = null;
         }
@@ -794,7 +1010,7 @@ namespace EckTimer
             if (resized)
             {
                 KeepWindowOnScreen();
-                if (!compact) normalSize = Bounds;
+                RememberWindowSize();
             }
         }
 
@@ -802,6 +1018,14 @@ namespace EckTimer
         {
             base.OnResizeEnd(e);
             KeepWindowOnScreen();
+            RememberWindowSize();
+        }
+
+        private void RememberWindowSize()
+        {
+            if (WindowState != FormWindowState.Normal) return;
+            if (compact) miniBounds = Bounds;
+            else normalSize = Size;
         }
 
         private void KeepWindowOnScreen()
@@ -844,6 +1068,29 @@ namespace EckTimer
                         if (int.TryParse(entry, out preset) && preset > 0 && preset <= 3599999 && !presets.Contains(preset))
                             presets.Add(preset);
                     }
+                int miniX, miniY, miniWidth, miniHeight;
+                if (fields.Length > 15 && int.TryParse(fields[12], out miniX) && int.TryParse(fields[13], out miniY)
+                    && int.TryParse(fields[14], out miniWidth) && int.TryParse(fields[15], out miniHeight)
+                    && miniWidth >= 72 && miniHeight >= 28)
+                    miniBounds = new Rectangle(miniX, miniY, miniWidth, miniHeight);
+
+                int normalWidth, normalHeight;
+                if (fields.Length > 17 && int.TryParse(fields[16], out normalWidth) && int.TryParse(fields[17], out normalHeight)
+                    && normalWidth >= 310 && normalHeight >= 280)
+                    normalSize = new Size(normalWidth, normalHeight);
+
+                if (fields.Length > 18) bool.TryParse(fields[18], out notesOpen);
+                normalNotesSize = ReadNotesSize(fields, 19, normalNotesSize);
+                compactNotesSize = ReadNotesSize(fields, 21, compactNotesSize);
+                float offsetX, offsetY;
+                var culture = CultureInfo.InvariantCulture;
+                if (fields.Length > 25 && float.TryParse(fields[24], NumberStyles.Float, culture, out offsetX)
+                    && float.TryParse(fields[25], NumberStyles.Float, culture, out offsetY)
+                    && Math.Abs(offsetX) <= 1000000 && Math.Abs(offsetY) <= 1000000)
+                    notesOffset = new PointF(offsetX, offsetY);
+                if (fields.Length > 26) bool.TryParse(fields[26], out normalNotesManualHeight);
+                if (fields.Length > 27) bool.TryParse(fields[27], out compactNotesManualHeight);
+                if (fields.Length > 23) notesText = Encoding.UTF8.GetString(Convert.FromBase64String(fields[23]));
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -853,8 +1100,19 @@ namespace EckTimer
             Bounds = KeepVisible(bounds);
         }
 
+        private static SizeF ReadNotesSize(string[] fields, int index, SizeF fallback)
+        {
+            float width, height;
+            var culture = CultureInfo.InvariantCulture;
+            return fields.Length > index + 1 && float.TryParse(fields[index], NumberStyles.Float, culture, out width)
+                && float.TryParse(fields[index + 1], NumberStyles.Float, culture, out height) && width > 0 && height > 0
+                ? new SizeF(width, height) : fallback;
+        }
+
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            notesReady = false;
+            notesSaveTimer.Dispose();
             if (refresh != null) refresh.Dispose();
             notifications.Dispose();
             digital.Dispose();
@@ -866,18 +1124,35 @@ namespace EckTimer
         private bool SaveSettings()
         {
             var bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            var mini = compact ? bounds : miniBounds;
+            var culture = CultureInfo.InvariantCulture;
+            string temporaryPath = settingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(settingsPath));
-                File.WriteAllText(settingsPath, string.Join("|", new object[] {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(settingsPath)));
+                File.WriteAllText(temporaryPath, string.Join("|", new object[] {
                     bounds.X, bounds.Y, bounds.Width, bounds.Height, TopMost, mode, (int)time.Duration.TotalSeconds,
-                    (int)time.CountdownSignal, (int)time.AlarmSignal, (int)alarm.Value.TimeOfDay.TotalMinutes, string.Join(",", presets), themeMenu.Checked
+                    (int)time.CountdownSignal, (int)time.AlarmSignal, (int)alarm.Value.TimeOfDay.TotalMinutes, string.Join(",", presets), themeMenu.Checked,
+                    mini.X, mini.Y, mini.Width, mini.Height, normalSize.Width, normalSize.Height,
+                    notesOpen, normalNotesSize.Width.ToString("R", culture), normalNotesSize.Height.ToString("R", culture),
+                    compactNotesSize.Width.ToString("R", culture), compactNotesSize.Height.ToString("R", culture),
+                    Convert.ToBase64String(Encoding.UTF8.GetBytes(notesText)),
+                    notesOffset.HasValue ? notesOffset.Value.X.ToString("R", culture) : "",
+                    notesOffset.HasValue ? notesOffset.Value.Y.ToString("R", culture) : "",
+                    normalNotesManualHeight, compactNotesManualHeight
                 }));
+                if (File.Exists(settingsPath)) File.Replace(temporaryPath, settingsPath, null);
+                else File.Move(temporaryPath, settingsPath);
                 return true;
             }
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
-
+            finally
+            {
+                try { File.Delete(temporaryPath); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
     }
 }
